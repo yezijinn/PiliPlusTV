@@ -1,0 +1,187 @@
+name: PiliPlusTV Auto Sync & Android APK Build
+
+on:
+  schedule:
+    # 每天北京时间 10:00 (UTC 02:00) 自动检查上游更新
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: "即使上游无新提交也强制编译 APK"
+        required: false
+        default: true
+        type: boolean
+      sync_upstream:
+        description: "编译前自动同步上游 bggRGjQaUbCoE/PiliPlus"
+        required: false
+        default: true
+        type: boolean
+      release_tag:
+        description: "发布 Tag（留空则更新 tv-latest）"
+        required: false
+        default: ""
+        type: string
+  push:
+    branches:
+      - main
+    paths:
+      - "lib/plugin/piliplus_tv/**"
+      - "tv_plugin/**"
+      - ".github/workflows/tv_build.yml"
+
+concurrency:
+  group: piliplus-tv-android-build
+  cancel-in-progress: false
+
+jobs:
+  build_android_tv:
+    name: Sync & Build Android TV APK (arm32+arm64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 自动同步上游 bggRGjQaUbCoE/PiliPlus
+        id: sync
+        if: ${{ github.event_name == 'schedule' || github.event.inputs.sync_upstream != 'false' }}
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/bggRGjQaUbCoE/PiliPlus.git
+          git fetch upstream main
+          AHEAD_COUNT=$(git rev-list --count HEAD..upstream/main)
+          echo "Upstream new commits: ${AHEAD_COUNT}"
+          if [ "${AHEAD_COUNT}" -gt 0 ]; then
+            git merge upstream/main --no-edit
+            git push origin HEAD:main
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "upstream_sha=$(git rev-parse --short upstream/main)" >> "$GITHUB_OUTPUT"
+
+      - name: 判断是否需要编译
+        id: gate
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ steps.sync.outputs.updated }}" != "true" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "定时检查：上游无新提交，跳过编译。"
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 配置 Java 21
+        if: steps.gate.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: "zulu"
+          java-version: "21"
+          cache: "gradle"
+          cache-dependency-path: |
+            android/*.gradle*
+            android/**/gradle-wrapper.properties
+
+      - name: 安装 Flutter（跟随上游 pubspec.yaml）
+        if: steps.gate.outputs.should_build == 'true'
+        uses: subosito/flutter-action@v2
+        id: flutter-action
+        with:
+          channel: stable
+          flutter-version-file: pubspec.yaml
+          cache: true
+
+      - name: 执行上游 Android 补丁
+        if: steps.gate.outputs.should_build == 'true'
+        shell: pwsh
+        run: lib/scripts/patch.ps1 android
+
+      - name: 注入 PiliPlusTV 非破坏性插件
+        if: steps.gate.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          python3 tv_plugin/inject.py apply
+          python3 tv_plugin/inject.py check
+
+      - name: 配置签名密钥（可选 Secrets）
+        if: steps.gate.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          if [ -n "${{ secrets.SIGN_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.SIGN_KEYSTORE_BASE64 }}" | base64 --decode > android/app/key.jks
+            {
+              echo "storeFile=key.jks"
+              echo "storePassword=${{ secrets.KEYSTORE_PASSWORD }}"
+              echo "keyAlias=${{ secrets.KEY_ALIAS }}"
+              echo "keyPassword=${{ secrets.KEY_PASSWORD }}"
+            } > android/key.properties
+            echo "已启用自定义 Release 签名。"
+          else
+            echo "未配置 SIGN_KEYSTORE_BASE64，将使用默认 debug 签名出包。"
+          fi
+
+      - name: 生成版本信息
+        if: steps.gate.outputs.should_build == 'true'
+        shell: pwsh
+        run: lib/scripts/build.ps1 android
+
+      - name: 编译合并版安卓 APK（armeabi-v7a + arm64-v8a，不拆分）
+        if: steps.gate.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          flutter build apk --release \
+            --target-platform android-arm,android-arm64 \
+            --dart-define-from-file=pili_release.json \
+            --no-pub
+
+      - name: 校验 APK 包含 32 位与 64 位 ARM 原生库
+        if: steps.gate.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          APK="build/app/outputs/flutter-apk/app-release.apk"
+          test -f "$APK"
+          unzip -l "$APK" | grep "lib/armeabi-v7a/" | head -n 5
+          unzip -l "$APK" | grep "lib/arm64-v8a/" | head -n 5
+          if unzip -l "$APK" | grep -q "lib/x86_64/"; then
+            echo "WARNING: unexpected x86_64 libs found in APK"
+          fi
+          ls -lh "$APK"
+          OUT_NAME="PiliPlusTV_android_${{ env.version }}_arm32_arm64.apk"
+          cp "$APK" "$OUT_NAME"
+          echo "apk_name=$OUT_NAME" >> "$GITHUB_ENV"
+
+      - name: 上传 Artifact
+        if: steps.gate.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: PiliPlusTV_Android_Universal_APK
+          path: ${{ env.apk_name }}
+
+      - name: 发布 GitHub Release
+        if: steps.gate.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag != '' && github.event.inputs.release_tag || 'tv-latest' }}
+          name: "PiliPlusTV ${{ env.version }} (arm32+arm64)"
+          make_latest: true
+          files: ${{ env.apk_name }}
+          body: |
+            自动同步上游 `bggRGjQaUbCoE/PiliPlus` (`${{ steps.sync.outputs.upstream_sha || 'manual' }}`) 并构建的安卓电视一体包（合并 `armeabi-v7a` + `arm64-v8a`，不拆分）。
+
+            ### 内置插件功能（非破坏性注入）
+            - **首页推荐发布日期筛选**：默认 Web 端推荐源，默认只保留最近 3 天发布的视频，可在「设置 → 推荐流设置」切换 `3 / 7 / 14 / 30` 天，并支持自动连续补拉。
+            - **电视遥控器指令增强**：
+              - 首页 **菜单键 / F5**：刷新推荐
+              - 播放页 **OK / 确认键**（`Select` / `Enter`）：播放 / 暂停（直播保留发弹幕）
+              - 播放页 **方向键 上 / 下**：音量精细调节 `±1%`（长按连发）
+              - 播放页 **媒体播放/暂停键**：控制播放/暂停
+              - 播放页 **菜单键**：切换全屏
+              - 播放页 **返回键**：全屏时先退出全屏，再按返回首页
